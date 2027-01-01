@@ -10,13 +10,29 @@ Python 3.10+. `pip install -r scripts/requirements.txt`
 
 `.github/workflows/monthly-cdc-update.yml` (`scripts/plan_run.py` decides what each run does):
 
-- **Monthly** (00:00 UTC on the 1st): `cdc_update.py` + `build_search_index.py`, commit `public/data/`, start `deploy.yml`.
+- **Monthly** (00:00 UTC on the 1st): `cdc_update.py` + `build_search_index.py`, then a data-update PR (below) and `deploy.yml`.
 - **Daily** (02:00 UTC), and on merges that change `scripts/plan_run.py` or `scripts/config/coverage.json`:
   if no real data is published yet, a first full build at `initial_per_institution` (now 1000). After that,
   it grows coverage toward `target_per_institution` (1000) while the published index was built with a
   smaller cap (`metadata.json` → `per_institution`) and the website reads the per-university files
   (`src/` references `faculty_search.json`). Otherwise it skips in seconds.
 - **Manual**: Actions tab → Run workflow, for a CDC or full run whenever you like.
+
+**Data-update PRs.** Every build that passes the quality gate opens a PR from `data-update/<date>-<run>`
+(label `data-update`) that records it: `data-updates/latest.json` (people, change since the last build,
+the universities that changed most, warnings, run link), a line in `data-updates/CHANGELOG.md`
+(`data_update_pr.py`), any `scripts/config` changes, and `public/data` when the data isn't on Hugging Face.
+By default the PR squash-merges itself right away and the workflow starts `deploy.yml` (a merge made with
+`GITHUB_TOKEN` doesn't trigger it). This needs Settings → Actions → General → "Allow GitHub Actions to create
+and approve pull requests"; without it the update is pushed to main directly, with a warning. Setting the
+repository variable `DATA_UPDATE_REVIEW=true` makes PRs wait for review instead: the build goes to the
+dataset's `staging` branch, and merging the PR copies it to `main` (`promote-data.yml`, `hf_sync.py promote`).
+A newer update closes an unmerged older one.
+
+**Keepalive.** GitHub disables scheduled workflows after 60 days without a commit. On every scheduled run the
+`keepalive` job calls the enable-workflow API for this workflow and, once main has gone 40 days without a commit,
+commits a timestamp to `data-updates/keepalive.txt`. A workflow that is already disabled must be re-enabled by hand
+(Actions → Monthly data update → Enable workflow).
 
 A full build runs one job per university (`plan_run.ingest_units`, at most 20 at a time and 250 in all), each with
 its own cache saved as `ingestion-uni-<name slug>--<run>`. The key depends only on the university's name, so adding
@@ -113,7 +129,7 @@ so the site loads one university's rows on demand. `metadata.json` records `sear
 With the repository variable `HF_DATASET_REPO` (e.g. `pikulsomesh/academic-matchmaker-data`) and the secret
 `HF_TOKEN` (a write token) set, the workflow pulls the published data from that dataset before planning,
 pushes `public/data` there after a build (`hf_sync.py`: one commit mirroring the folder, then a history squash),
-and commits only `scripts/config`. The first run with an empty dataset seeds it with the current data even
+and the data-update PR carries only the summary and `scripts/config`. The first run with an empty dataset seeds it with the current data even
 when the plan skips. The size budget becomes `hosted_size_budget_mb` (8,000) instead of `size_budget_mb`.
 `deploy.yml` then builds the site with `VITE_DATA_URL=https://huggingface.co/datasets/<repo>/resolve/main/`;
 the site falls back to its bundled `public/data` while that URL doesn't answer. Without the variable and

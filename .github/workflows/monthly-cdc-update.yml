@@ -23,12 +23,46 @@ permissions:
   contents: write
   actions: write
   issues: write
+  pull-requests: write
 
 concurrency:
   group: data-update
   cancel-in-progress: false
 
 jobs:
+  # GitHub turns scheduled workflows off after 60 days without a commit, and with the data on Hugging Face
+  # a quiet stretch (no growth, or data-update PRs left unmerged) can easily last that long. On every
+  # scheduled run this re-affirms the workflow as enabled and, once main has had no commit for 40 days,
+  # commits a timestamp to data-updates/keepalive.txt. It cannot re-enable a workflow that is already
+  # disabled: that takes Actions > Monthly data update > Enable workflow.
+  keepalive:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Keep the schedule active
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IDLE_DAYS: 40
+        run: |
+          gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/monthly-cdc-update.yml/enable" \
+            || echo "::warning::Couldn't call the enable-workflow API; relying on the keepalive commit."
+          idle=$(( ($(date +%s) - $(git log -1 --format=%ct)) / 86400 ))
+          echo "Last commit on ${GITHUB_REF_NAME} was ${idle} days ago."
+          if [ "$idle" -lt "$IDLE_DAYS" ]; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          mkdir -p data-updates
+          date -u +%Y-%m-%dT%H:%M:%SZ > data-updates/keepalive.txt
+          git add data-updates/keepalive.txt
+          git commit -m "chore: keep scheduled workflows active (${idle} days without a commit)"
+          for i in 1 2 3; do
+            git pull --rebase origin "$GITHUB_REF_NAME" && git push origin "HEAD:$GITHUB_REF_NAME" && exit 0
+            sleep $((i * 10))
+          done
+          echo "::error::Couldn't push the keepalive commit."
+          exit 1
+
   # Decides what this run does (full, cdc or skip) and how to split a full build; see scripts/plan_run.py.
   plan:
     runs-on: ubuntu-latest
@@ -243,33 +277,99 @@ jobs:
         uses: ./.github/actions/laureate-test
 
       # Also runs on a skipped plan the first time, to seed an empty dataset with the current data.
+      # With DATA_UPDATE_REVIEW=true a build goes to the dataset's "staging" branch, and the site only
+      # switches to it when the data-update PR is merged (promote-data.yml). Seeding always goes to main.
       - name: Publish data to Hugging Face
         if: >
           env.HF_DATASET_REPO != '' && ((needs.plan.outputs.mode != 'skip' && steps.assemble.outputs.paused != 'true')
           || steps.hf_pull.outputs.empty == 'true')
-        run: python scripts/hf_sync.py push --message "${{ needs.plan.outputs.mode }} update $(date -u +%Y-%m-%d)"
+        env:
+          REVISION: ${{ vars.DATA_UPDATE_REVIEW == 'true' && needs.plan.outputs.mode != 'skip' && 'staging' || 'main' }}
+        run: python scripts/hf_sync.py push --revision "$REVISION" --message "${{ needs.plan.outputs.mode }} update $(date -u +%Y-%m-%d)"
 
-      - name: Commit updated data
+      # Every published build reaches main through a pull request with a summary of what changed
+      # (data-updates/latest.json and CHANGELOG.md; the data itself stays on Hugging Face). By default the PR
+      # merges itself, since the quality gate above already passed. With DATA_UPDATE_REVIEW=true it waits for
+      # a person; a newer update replaces an unmerged one. Opening PRs needs Settings > Actions > General >
+      # "Allow GitHub Actions to create and approve pull requests"; without it an auto-merge update is pushed
+      # to main directly instead.
+      - name: Open the data-update pull request
         id: commit
         if: needs.plan.outputs.mode != 'skip' && steps.assemble.outputs.paused != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ needs.plan.outputs.mode }}
+          REVIEW: ${{ vars.DATA_UPDATE_REVIEW == 'true' && 'true' || 'false' }}
+          BASE: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
+          R="$GITHUB_REPOSITORY"
+          day=$(date -u +%Y-%m-%d)
+          run_url="${GITHUB_SERVER_URL}/${R}/actions/runs/${GITHUB_RUN_ID}"
+          staged=""
+          if [ "$REVIEW" = true ] && [ -n "$HF_DATASET_REPO" ]; then staged="--staged"; fi
+          python scripts/data_update_pr.py record --mode "$MODE" --date "$day" --run-url "$run_url" $staged \
+            --body-out .cache/data_update_pr.md
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          # With Hugging Face hosting only config changes are committed; the data is in the dataset.
-          if [ -n "$HF_DATASET_REPO" ]; then git add scripts/config; else git add public/data scripts/config; fi
+          # With Hugging Face hosting only the summary and config changes are committed; the data is in the dataset.
+          if [ -n "$HF_DATASET_REPO" ]; then git add data-updates scripts/config; else git add public/data data-updates scripts/config; fi
           if git diff --cached --quiet; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "No data changes."
-          else
-            git commit -m "data: ${{ needs.plan.outputs.mode }} update $(date -u +%Y-%m-%d)"
-            # main may have moved during a long build; data files are only written here.
-            # --autostash: with Hugging Face hosting the generated public/data files stay uncommitted.
-            git pull --rebase --autostash origin "${{ github.ref_name }}"
-            git push
-            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "No changes to record."
+            exit 0
           fi
+          branch="data-update/${day}-${GITHUB_RUN_ID}"
+          git checkout -b "$branch"
+          git commit -m "data: ${MODE} update ${day}"
+          git push origin "$branch"
 
-      # Pushes made with GITHUB_TOKEN do not trigger other workflows, so start the
+          # An unmerged older update is replaced by this one.
+          for old in $(gh api "repos/$R/pulls?state=open&per_page=100" \
+                         --jq '.[] | select(.head.ref | startswith("data-update/")) | .number'); do
+            gh api -X POST "repos/$R/issues/$old/comments" -f body="Replaced by a newer data update (${run_url})." >/dev/null || true
+            gh api -X PATCH "repos/$R/pulls/$old" -f state=closed >/dev/null || true
+          done
+
+          title="Data ${MODE} update ${day}"
+          if ! pr=$(gh api -X POST "repos/$R/pulls" -f title="$title" -f head="$branch" -f base="$BASE" \
+                      -F body=@.cache/data_update_pr.md --jq .number); then
+            if [ "$REVIEW" = true ]; then
+              echo "::error::Couldn't open the data-update PR. Turn on Settings > Actions > General > Allow GitHub Actions to create and approve pull requests."
+              exit 1
+            fi
+            echo "::warning::Couldn't open a PR (Settings > Actions > General > Allow GitHub Actions to create and approve pull requests); pushing the update to ${BASE} directly."
+            git pull --rebase --autostash origin "$BASE"
+            git push origin "HEAD:${BASE}"
+            git push origin --delete "$branch" || true
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "pr=$pr" >> "$GITHUB_OUTPUT"
+          gh api -X POST "repos/$R/issues/$pr/labels" -f "labels[]=data-update" >/dev/null || true
+
+          if [ "$REVIEW" = true ]; then
+            gh api -X POST "repos/$R/issues/$pr/assignees" -f "assignees[]=$GITHUB_REPOSITORY_OWNER" >/dev/null || true
+            gh api -X POST "repos/$R/pulls/$pr/requested_reviewers" -f "reviewers[]=$GITHUB_REPOSITORY_OWNER" >/dev/null || true
+            echo "::notice::Data-update PR #$pr is waiting for review; merging it publishes the data."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # main may have moved during a long build; the merge API merges it in (the files don't overlap).
+          for i in 1 2 3 4; do
+            sleep $((i * 5))  # GitHub computes mergeability just after the PR opens
+            if gh api -X PUT "repos/$R/pulls/$pr/merge" -f merge_method=squash -f commit_title="${title} (#${pr})" >/dev/null; then
+              merged=true; break
+            fi
+          done
+          if [ "${merged:-}" != true ]; then
+            echo "::error::Couldn't merge data-update PR #$pr; merge it by hand. The data is already live."
+            exit 1
+          fi
+          gh api -X DELETE "repos/$R/git/refs/heads/$branch" >/dev/null || true
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      # Merges and pushes made with GITHUB_TOKEN do not trigger other workflows, so start the
       # Pages deployment explicitly (workflow_dispatch is the documented exception).
       - name: Redeploy site
         if: steps.commit.outputs.changed == 'true'
