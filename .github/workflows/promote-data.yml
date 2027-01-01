@@ -1,0 +1,38 @@
+name: Publish reviewed data
+
+# Only used with the DATA_UPDATE_REVIEW=true repo variable: a data build then waits on the Hugging Face
+# "staging" branch, and merging its data-update PR (which changes data-updates/latest.json) copies it
+# onto the dataset's main branch, which the site reads. In the default auto-merge mode latest.json
+# says "staged": false and this does nothing.
+on:
+  push:
+    branches: [main]
+    paths: [data-updates/latest.json]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hf-promote
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    env:
+      HF_DATASET_REPO: ${{ vars.HF_DATASET_REPO }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check whether this update is staged
+        id: staged
+        run: echo "staged=$(python3 -c 'import json; print(str(json.load(open("data-updates/latest.json")).get("staged", False)).lower())')" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v5
+        if: steps.staged.outputs.staged == 'true' && env.HF_DATASET_REPO != ''
+        with:
+          python-version: '3.12'
+      - name: Promote staging to main
+        if: steps.staged.outputs.staged == 'true' && env.HF_DATASET_REPO != ''
+        run: |
+          pip install "huggingface_hub>=0.25"
+          python scripts/hf_sync.py promote --from staging --message "Publish reviewed update $(date -u +%Y-%m-%d)"
