@@ -1,0 +1,18 @@
+{
+  "date": "2027-01-02",
+  "mode": "cdc",
+  "staged": false,
+  "people": 181568,
+  "previous_people": 181568,
+  "change": 0,
+  "universities": 200,
+  "universities_changed": 0,
+  "size_mb": 467.1,
+  "last_cdc_run": "2027-01-01",
+  "generated_at": "2027-01-01T23:49:39Z",
+  "warnings": [
+    "1 universities have under 50% of the 1000 per-university cap, check they matched the right institution: Al-Farabi Kazakh National University (142)"
+  ],
+  "run_url": "https://github.com/pikulsomesh/academic-matchmaker/actions/runs/53215337237",
+  "largest_changes": []
+}
